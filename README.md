@@ -42,6 +42,8 @@ sudo apt install ./clipstack_0.0.2_amd64.deb
 chmod +x clipstack-0.0.2-x86_64.AppImage && ./clipstack-0.0.2-x86_64.AppImage
 ```
 
+各版本的发行说明、附件对比与 SHA-256 校验值见 [docs/releases/](docs/releases/)。
+
 ### 从源码构建
 
 ```bash
@@ -132,7 +134,9 @@ clipstack/
 │   ├── x11/             XGrabKey / XTest / 快捷键解析（cgo）
 │   ├── ui/              面板、设置窗口、托盘菜单、主题 CSS
 │   └── app/             装配：捕获、粘贴时序、单实例、信号处理
-├── docs/screenshots/    README 中的界面截图
+├── docs/
+│   ├── screenshots/     README 中的界面截图
+│   └── releases/        各版本发行说明与附件校验值
 ├── dist/                systemd 服务与桌面自启动模板
 ├── assets/              图标等资源
 ├── build.sh             构建脚本

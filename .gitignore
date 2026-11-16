@@ -1,0 +1,12 @@
+# 构建产物
+/bin/
+/dist/*.deb
+/dist/*.AppImage
+/squashfs-root/
+
+# 编辑器与系统文件
+*.swp
+.DS_Store
+
+# 工具二进制（随源码编译）
+/tools/menutest/menutest

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=clipstack
+GenericName=剪贴板历史管理
+Comment=轻量级剪贴板历史：默认 Super+V 唤起历史面板（快捷键可在设置中自行更换），选择后自动粘贴
+# Icon 必须是 hicolor 主题中的应用图标名（不带扩展名）：桌面菜单、
+# 任务栏、Alt-Tab 都靠它取图标；缺省时 Cinnamon 会退化成灰色通用图标。
+Icon=clipstack
+Exec=clipstack
+TryExec=clipstack
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=clipboard;history;剪贴板;历史;
+StartupNotify=false
+# 让应用窗口与桌面入口归为同一应用（任务栏图标不重复、正确取图标）
+StartupWMClass=clipstack
+X-GNOME-Autostart-enabled=true

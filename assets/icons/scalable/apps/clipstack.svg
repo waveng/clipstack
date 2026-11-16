@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="clipstack 剪贴板历史">
+  <title>clipstack</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8E7CF8"/>
+      <stop offset="0.55" stop-color="#6659EE"/>
+      <stop offset="1" stop-color="#4B41D6"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0.1" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="9" stdDeviation="11" flood-color="#231A66" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+
+  <!-- 圆角底板：主体品牌色 -->
+  <rect x="36" y="36" width="440" height="440" rx="104" fill="url(#plate)"/>
+  <rect x="36" y="36" width="440" height="440" rx="104" fill="url(#sheen)"/>
+
+  <!-- 两张后层卡片：表达“历史堆叠” -->
+  <rect x="160" y="110" width="232" height="276" rx="30" fill="#ffffff" opacity="0.20"/>
+  <rect x="150" y="120" width="232" height="276" rx="30" fill="#ffffff" opacity="0.38"/>
+
+  <!-- 主卡片 -->
+  <g filter="url(#cardShadow)">
+    <rect x="140" y="130" width="232" height="276" rx="30" fill="#ffffff"/>
+  </g>
+
+  <!-- 顶部夹子（剪贴板语义） -->
+  <rect x="204" y="106" width="104" height="56" rx="20" fill="#ffffff"/>
+  <rect x="230" y="122" width="52" height="14" rx="7" fill="#5B4FE8"/>
+
+  <!-- 三条内容行：文字条目预览 -->
+  <rect x="174" y="216" width="164" height="20" rx="10" fill="#5B4FE8" opacity="0.85"/>
+  <rect x="174" y="262" width="164" height="20" rx="10" fill="#5B4FE8" opacity="0.55"/>
+  <rect x="174" y="308" width="96" height="20" rx="10" fill="#5B4FE8" opacity="0.32"/>
+</svg>

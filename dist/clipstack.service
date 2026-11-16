@@ -1,0 +1,16 @@
+[Unit]
+Description=clipstack - lightweight clipboard history manager (X11/GTK3)
+After=graphical-session.target
+
+[Service]
+# 源码运行时改成 bin/clipstack 的绝对路径
+ExecStart=/usr/bin/clipstack
+Restart=on-failure
+RestartSec=3
+# 空闲零开销：无需任何限流；日志走 journal
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=clipstack
+
+[Install]
+WantedBy=graphical-session.target

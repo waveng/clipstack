@@ -2,9 +2,9 @@
 # clipstack 打包脚本：生成 deb 与 AppImage。
 #
 # 前置：先运行 ./build.sh 生成 bin/clipstack；assets/icons 下有多尺寸图标。
-# 产物：
-#   dist/clipstack_1.0.0_amd64.deb        —— deb 包（双击或 apt install 安装）
-#   dist/clipstack-1.0.0-x86_64.AppImage  —— 免安装单文件（chmod +x 后直接运行）
+# 产物（VERSION 取自 internal/config/config.go）：
+#   dist/clipstack_<VERSION>_amd64.deb        —— deb 包（双击或 apt install 安装）
+#   dist/clipstack-<VERSION>-x86_64.AppImage  —— 免安装单文件（chmod +x 后直接运行）
 #
 # 说明：
 #   - 两者的运行时依赖均为目标机的 GTK3 / X11 运行库
@@ -61,12 +61,27 @@ Architecture: amd64
 Depends: libgtk-3-0, libxtst6, libx11-6, libglib2.0-0, hicolor-icon-theme
 Maintainer: wangbo <wangbo@local>
 Description: 轻量级剪贴板历史管理工具
- 全局快捷键唤起历史面板，支持文本/图片条目、键盘导航与
- 自动回贴；托盘常驻（SNI 协议），提供主题/快捷键/上限设置。
+ 全局快捷键唤起历史面板，支持文本/图片/文件条目、键盘导航与
+ 自动回贴；托盘常驻（SNI 协议），提供主题/透明度/字体/快捷键设置。
 EOF
+# 与仓库根 LICENSE（MIT）保持一致；旧文案「仅供个人使用」与开源分发冲突。
 cat > "$DEB/usr/share/doc/clipstack/copyright" <<'EOF'
-clipstack — 轻量级剪贴板历史管理工具
-仅供个人使用，无附加许可限制。
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: clipstack
+Source: https://github.com/waveng/clipstack
+
+Files: *
+Copyright: 2026 clipstack contributors
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ The above copyright notice and this permission notice shall be included in
+ all copies or substantial portions of the Software.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
 EOF
 chmod 644 "$DEB/usr/share/doc/clipstack/copyright"
 

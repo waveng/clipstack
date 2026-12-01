@@ -20,9 +20,120 @@ package x11
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <X11/extensions/XTest.h>
+
+// ---------------------------------------------------------------------------
+// Xlib 并发约束（clipstack v0.0.3 修复「偶发崩溃退出」的核心）
+//
+// libX11 1.8.x 的 src/xcb_io.c:257 poll_for_event() 有一条硬断言：
+//     assert(dpy->xcb->event_owner == XlibOwnsEventQueue && !dpy->xcb->event_waiter);
+// 也就是说，同一条 Display 连接上，只要有一个线程阻塞在 XNextEvent()
+// （event_waiter=1），另一个线程再调用任何「等回复」的 Xlib 函数
+// （XSync / XQueryPointer / XGetInputFocus / XQueryTree ...）就可能直接
+// SIGABRT。XInitThreads() 只保证锁的线程安全，并不能解除这条约束。
+//
+// 本包的做法：
+//   1) 所有 Xlib 调用由 Go 侧一把互斥锁串行化（见 Conn.mu）；
+//   2) 事件循环不再阻塞在 Xlib 内部的 XNextEvent，而是先 XPending()
+//      确认队列非空再取事件，队列空时在「连接 fd + 唤醒管道」上 poll(-1)。
+//      这样任何线程都不会成为 event_waiter，空闲时依然是 0 CPU、无轮询。
+//   3) 唤醒管道让控制线程在改完 X 状态后能立刻把事件循环叫醒。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	int kind; // 1 = KeyPress, 2 = KeyRelease, 3 = ButtonPress
+	unsigned int keycode;
+	unsigned int state;
+	int x, y; // 根窗口坐标（仅 ButtonPress 有效）
+	int button;
+} x11_key_event;
+
+// 窗口在遍历过程中被别的程序销毁是常态（浏览器/终端频繁开关窗口），
+// 这类异步 BadWindow/BadMatch 若交给 GDK 的默认错误处理器会直接 exit(1)，
+// 表现为「用着用着程序就不见了」。这里统一吞掉并链式保留 GDK 的处理器。
+static XErrorHandler cs_prev_error_handler = NULL;
+
+static int cs_tolerant_error(Display *d, XErrorEvent *e) {
+	if (e->error_code == BadWindow || e->error_code == BadMatch ||
+	    e->error_code == BadDrawable) {
+		return 0;
+	}
+	if (cs_prev_error_handler) {
+		return cs_prev_error_handler(d, e);
+	}
+	return 0;
+}
+
+static void cs_install_error_handler(void) {
+	cs_prev_error_handler = XSetErrorHandler(cs_tolerant_error);
+}
+
+static int cs_wake_pipe[2] = {-1, -1};
+
+static void cs_wake_init(void) {
+	if (cs_wake_pipe[0] >= 0) return;
+	if (pipe(cs_wake_pipe) == 0) {
+		// 两端都要非阻塞：读端若保持阻塞，排空管道时的最后一次
+		// read() 会永久卡住事件循环（本次调试中实际踩到）。
+		for (int i = 0; i < 2; i++) {
+			int fl = fcntl(cs_wake_pipe[i], F_GETFL, 0);
+			if (fl >= 0) fcntl(cs_wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+		}
+	}
+}
+
+static void cs_wake_signal(void) {
+	if (cs_wake_pipe[1] < 0) return;
+	char b = 1;
+	ssize_t n = write(cs_wake_pipe[1], &b, 1);
+	(void)n;
+}
+
+static int cs_conn_fd(Display *d) { return ConnectionNumber(d); }
+
+// cs_wait_xfd 在 X 连接 fd 与唤醒管道上等待（不进 Xlib，不持锁）。
+// 1s 兜底超时只是防止 Xlib 内部缓冲了事件却没让 fd 变可读的极端情形，
+// 每秒一次系统调用，不是轮询，空闲 CPU 仍为 0。
+static void cs_wait_xfd(int xfd) {
+	struct pollfd fds[2];
+	fds[0].fd = xfd;              fds[0].events = POLLIN; fds[0].revents = 0;
+	fds[1].fd = cs_wake_pipe[0];  fds[1].events = POLLIN; fds[1].revents = 0;
+	int r = poll(fds, 2, 1000);
+	(void)r;
+	if (cs_wake_pipe[0] >= 0 && (fds[1].revents & POLLIN)) {
+		char buf[64];
+		while (read(cs_wake_pipe[0], buf, sizeof(buf)) > 0) { }
+	}
+}
+
+// cs_try_next_event 只有在 XPending > 0 时才调 XNextEvent；
+// XNextEvent 因而永远走「从队列弹一个」的路径，不会进入 _XReadEvents
+// （那条路径才会设置 event_waiter=1 并阻塞）。
+static int cs_try_next_event(Display *d, x11_key_event *out) {
+	while (XPending(d) > 0) {
+		XEvent ev;
+		XNextEvent(d, &ev);
+		if (ev.type == KeyPress || ev.type == KeyRelease) {
+			out->kind    = (ev.type == KeyPress) ? 1 : 2;
+			out->keycode = ev.xkey.keycode;
+			out->state   = ev.xkey.state;
+			return 1;
+		}
+		if (ev.type == ButtonPress) {
+			out->kind   = 3;
+			out->x      = ev.xbutton.x_root;
+			out->y      = ev.xbutton.y_root;
+			out->button = ev.xbutton.button;
+			return 1;
+		}
+	}
+	return 0;
+}
 
 // silent_error 吞掉 XGrabKey 冲突（BadAccess）等异步错误，
 // 让“快捷键被其他程序占用”不至于崩溃整个进程。
@@ -166,35 +277,6 @@ static void x11_ungrab_nav(Display* d) {
 	}
 	XSync(d, False);
 	XSetErrorHandler(old);
-}
-
-typedef struct {
-	int kind; // 1 = KeyPress, 2 = KeyRelease, 3 = ButtonPress
-	unsigned int keycode;
-	unsigned int state;
-	int x, y; // 根窗口坐标（仅 ButtonPress 有效）
-	int button;
-} x11_key_event;
-
-// x11_next_key 阻塞等待下一个 KeyPress/KeyRelease/ButtonPress，其余事件丢弃。
-static int x11_next_key(Display* d, x11_key_event* out) {
-	for (;;) {
-		XEvent ev;
-		XNextEvent(d, &ev);
-		if (ev.type == KeyPress || ev.type == KeyRelease) {
-			out->kind    = (ev.type == KeyPress) ? 1 : 2;
-			out->keycode = ev.xkey.keycode;
-			out->state   = ev.xkey.state;
-			return 1;
-		}
-		if (ev.type == ButtonPress) {
-			out->kind   = 3;
-			out->x      = ev.xbutton.x_root;
-			out->y      = ev.xbutton.y_root;
-			out->button = ev.xbutton.button;
-			return 1;
-		}
-	}
 }
 
 // x11_select_root_button 订阅/取消订阅根窗口的鼠标按下事件。
@@ -405,6 +487,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -420,28 +505,38 @@ const (
 const modCareMask = ModShift | ModControl | ModAlt | ModSuper
 
 // Conn 是一条独立的 X 服务器连接。
+//
+// mu 保证「同一时刻只有一个线程在 Xlib 里」：事件循环、GTK 主线程的抓取/查询、
+// 粘贴 goroutine 的焦点轮询都会碰这条 Display，并发调用会触发 libX11
+// xcb_io.c 的 event_owner/event_waiter 断言（SIGABRT），详见 C 段注释。
+// 事件循环等待事件时会先释放 mu 再 poll(2) 连接 fd，因此不会死锁，
+// 空闲时也没有任何定时器或轮询开销。
 type Conn struct {
-	d *C.Display
+	d      *C.Display
+	mu     sync.Mutex
+	closed atomic.Bool
 }
+
+// InstallErrorHandler 在 gtk.Init 之后安装「容忍窗口消失」的 X 错误处理器。
+// X 的错误处理器是进程全局的：本进程同时有 GDK 的连接和自有连接，
+// 查询窗口树时窗口刚好被销毁产生的 BadWindow 若不拦下，GDK 默认处理器
+// 会直接 exit(1)，表现为偶发「静默退出」。
+func InstallErrorHandler() { C.cs_install_error_handler() }
 
 // InitThreads 必须在**本进程第一次调用 Xlib 之前**执行（app.Run 里要排在
 // gtk.Init 前面）。
 //
 // XInitThreads() 只在“进程内还没打开过任何 display”时生效，之后再调是空转
-// （返回 0、锁不会装上）。而 GDK 在 gtk.Init 里就打开了自己的 display ——
-// 早期实现把这一步放在 Open() 里（gtk.Init 之后），等于没做：本程序有一条
-// X11 事件循环 goroutine 与 GTK 主线程共用同一个 Display（抓导航键、查鼠标
-// 位置），两条线程同时进 Xlib 就会随机撞上
-//
-//	xcb_io.c:257: poll_for_event: 假设 'dpy->xcb->event_owner == XlibOwnsEventQueue
-//	&& !dpy->xcb->event_waiter' 失败
-//
-// 然后直接 SIGABRT（实测在唤出面板抓导航键的瞬间偶发崩溃）。
+// （返回 0、锁不会装上）。注意它只提供锁的线程安全，**不能**让
+// 「一个线程阻塞在 XNextEvent、另一个线程等回复」变得合法：libX11 1.8.7
+// 的 poll_for_event() 仍会断言 !event_waiter 并 SIGABRT。真正的修复是
+// Conn.mu + 非阻塞事件循环（见 C 段开头）。
 func InitThreads() { C.x11_init_threads() }
 
 // Open 连接 $DISPLAY 指示的 X 服务器。
 func Open() (*Conn, error) {
 	C.x11_init_threads() // 再调一次是无害的幂等兜底（见 InitThreads 的说明）
+	C.cs_wake_init()
 	d := C.x11_open()
 	if d == nil {
 		return nil, errors.New("无法打开 X11 显示（请在 X11 会话中运行；纯 Wayland 会话不受支持）")
@@ -449,51 +544,96 @@ func Open() (*Conn, error) {
 	return &Conn{d: d}, nil
 }
 
+// wake 叫醒可能在 poll(2) 中等待的事件循环（调用方已释放/即将释放 mu）。
+func (c *Conn) wake() { C.cs_wake_signal() }
+
 // Close 释放连接。
 func (c *Conn) Close() {
-	if c != nil && c.d != nil {
-		C.x11_close(c.d)
-		c.d = nil
+	if c == nil || c.d == nil {
+		return
 	}
+	c.mu.Lock()
+	if c.closed.Swap(true) {
+		c.mu.Unlock()
+		return
+	}
+	C.x11_close(c.d)
+	c.d = nil
+	c.mu.Unlock()
+	c.wake()
 }
 
 // Keycode 返回 keysym 对应的物理键码（用于 XGrabKey）。
 func (c *Conn) Keycode(keysym uint) uint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	return uint(C.x11_keycode(c.d, C.ulong(keysym)))
 }
 
 // GrabHotkey 抓取 (keycode, mods) 组合。返回成功的变体个数，0 表示整体失败
 // （典型原因是快捷键被其他程序抢占）。
 func (c *Conn) GrabHotkey(keycode, mods uint) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	return int(C.x11_grab(c.d, C.uint(keycode), C.uint(mods)))
 }
 
 // UngrabHotkey 解除抓取。
 func (c *Conn) UngrabHotkey(keycode, mods uint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_ungrab(c.d, C.uint(keycode), C.uint(mods))
 }
 
-// NextKey 阻塞等待下一个按键事件。仅用于独立 goroutine：
-// CGO 调用阻塞时 Go 运行时会挂起当前 M，其余 goroutine 照常调度，
-// 空闲时不消耗任何 CPU（事件驱动，无轮询）。
+// NextKey 等待下一个按键/根窗口鼠标事件。仅用于独立 goroutine。
+//
+// 与旧实现的关键区别：**不再阻塞在 Xlib 内部的 XNextEvent**。那条路径会
+// 把本连接标记为 event_waiter=1，此时 GTK 主线程只要再调一次 XSync /
+// XQueryPointer 之类的回复型调用，libX11 的 poll_for_event() 断言就会
+// SIGABRT（本次「偶发崩溃退出」的根因）。现在改为：
+//
+//	取锁 → XPending/XNextEvent 弹出已排队事件 → 释放锁 → poll(连接 fd)
+//
+// 事件循环等待时既不持锁也不进 Xlib，控制线程可以安全地调用任意 Xlib
+// 函数；空闲时阻塞在 poll(2) 上，没有定时器与轮询开销。
 func (c *Conn) NextKey() Event {
 	ev := (*C.x11_key_event)(C.malloc(C.sizeof_x11_key_event))
 	defer C.free(unsafe.Pointer(ev))
-	if C.x11_next_key(c.d, ev) != 1 {
-		return Event{}
-	}
-	return Event{
-		Kind:    int(ev.kind),
-		Keycode: uint(ev.keycode),
-		State:   uint(ev.state),
-		X:       int(ev.x),
-		Y:       int(ev.y),
-		Button:  int(ev.button),
+	for {
+		if c.closed.Load() {
+			time.Sleep(20 * time.Millisecond) // 退出过程中不要空转
+			return Event{}
+		}
+		c.mu.Lock()
+		if c.d == nil {
+			c.mu.Unlock()
+			return Event{}
+		}
+		got := C.cs_try_next_event(c.d, ev)
+		xfd := C.cs_conn_fd(c.d)
+		c.mu.Unlock()
+		if got == 1 {
+			return Event{
+				Kind:    int(ev.kind),
+				Keycode: uint(ev.keycode),
+				State:   uint(ev.state),
+				X:       int(ev.x),
+				Y:       int(ev.y),
+				Button:  int(ev.button),
+			}
+		}
+		C.cs_wait_xfd(xfd)
 	}
 }
 
 // SelectRootButtonPress 订阅/取消订阅根窗口鼠标按下事件。
 func (c *Conn) SelectRootButtonPress(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	o := 0
 	if on {
 		o = 1
@@ -503,11 +643,17 @@ func (c *Conn) SelectRootButtonPress(on bool) {
 
 // FakeCtrlV 在当前焦点窗口模拟按下并松开 Ctrl+V。
 func (c *Conn) FakeCtrlV() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_fake_ctrl_v(c.d)
 }
 
 // FakeKey 模拟单个物理键的按下/抬起（自动化验证使用）。
 func (c *Conn) FakeKey(keycode uint, press bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	p := 0
 	if press {
 		p = 1
@@ -518,16 +664,25 @@ func (c *Conn) FakeKey(keycode uint, press bool) {
 // Click 把指针移到 (x,y) 并模拟一次鼠标点击（自动化验证使用）。
 // button: 1=左键, 2=中键, 3=右键。
 func (c *Conn) Click(x, y, button int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_click(c.d, C.int(x), C.int(y), C.int(button))
 }
 
 // MoveTo 只移动指针不做点击（自动化验证：用于触发托盘悬浮提示）。
 func (c *Conn) MoveTo(x, y int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_move(c.d, C.int(x), C.int(y))
 }
 
 // ClickHold 与 Click 相同，但按住 holdMs 毫秒再抬起（托盘菜单调试用）。
 func (c *Conn) ClickHold(x, y, button, holdMs int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_click_hold(c.d, C.int(x), C.int(y), C.int(button), C.int(holdMs))
 }
 
@@ -560,6 +715,9 @@ const (
 
 // QueryPointer 返回鼠标在根窗口坐标系中的位置。
 func (c *Conn) QueryPointer() (x, y int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	var cx, cy C.int
 	C.x11_query_pointer(c.d, &cx, &cy)
 	return int(cx), int(cy)
@@ -568,6 +726,9 @@ func (c *Conn) QueryPointer() (x, y int) {
 // PointerState 返回指针坐标与按键掩码（Button1Mask=1<<8 等）。
 // 面板可见时用于检测“点击面板外部”从而自动隐藏。
 func (c *Conn) PointerState() (x, y int, mask uint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	var cx, cy C.int
 	m := C.x11_pointer_state(c.d, &cx, &cy)
 	return int(cx), int(cy), uint(m)
@@ -578,6 +739,9 @@ func (c *Conn) PointerState() (x, y int, mask uint) {
 // 与 GrabKeyboard（抢占整个键盘）相比，它不依赖窗口焦点，也不会被
 // 输入法持有的活动键盘抓取挡住——这是面板导航可靠性最关键的一环。
 func (c *Conn) GrabNavKeys() (ok int, failedMask uint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	var mask C.uint
 	n := C.x11_grab_nav(c.d, &mask)
 	return int(n), uint(mask)
@@ -588,12 +752,18 @@ var NavKeyNames = []string{"Up", "Down", "Return", "KP_Enter", "Escape", "Prior"
 
 // UngrabNavKeys 释放导航键抓取。
 func (c *Conn) UngrabNavKeys() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_ungrab_nav(c.d)
 }
 
 // FocusedWindow 返回当前持有键盘焦点的窗口 ID（0 表示无）。
 // 粘贴时序用：面板弹出前记录目标窗口，模拟 Ctrl+V 前等待焦点归还。
 func (c *Conn) FocusedWindow() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	var w C.ulong
 	C.x11_focused_window(c.d, &w)
 	return uint64(w)
@@ -601,17 +771,26 @@ func (c *Conn) FocusedWindow() uint64 {
 
 // SetInputFocus 把键盘焦点交给指定窗口。
 func (c *Conn) SetInputFocus(win uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_set_focus(c.d, C.ulong(win))
 }
 
 // RaiseWindow 把指定窗口提到堆叠最前。
 func (c *Conn) RaiseWindow(win uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_raise(c.d, C.ulong(win))
 }
 
 // FindToplevelByTitle 按 _NET_WM_NAME + 本进程 PID 精确匹配查找窗口
 // （找不到为 0）。递归 4 层以覆盖 WM frame 下的被重挂窗口。
 func (c *Conn) FindToplevelByTitle(title string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	cstr := C.CString(title)
 	defer C.free(unsafe.Pointer(cstr))
 	return uint64(C.x11_find_toplevel(c.d, cstr, C.size_t(len(title)),
@@ -620,21 +799,33 @@ func (c *Conn) FindToplevelByTitle(title string) uint64 {
 
 // ActivateWindow 以 EWMH 标准方式请求 WM 置顶并聚焦窗口。
 func (c *Conn) ActivateWindow(win uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_activate_window(c.d, C.ulong(win))
 }
 
 // GrabKeyboard 抢占键盘：成功后所有按键事件经 NextKey 送达本连接。
 func (c *Conn) GrabKeyboard() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	return int(C.x11_grab_keyboard(c.d)) == 0 // GrabSuccess == 0
 }
 
 // UngrabKeyboard 释放键盘抓取。
 func (c *Conn) UngrabKeyboard() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	C.x11_ungrab_keyboard(c.d)
 }
 
 // ScreenSize 返回默认屏幕尺寸（像素）。
 func (c *Conn) ScreenSize() (w, h int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.wake()
 	var cw, ch C.int
 	C.x11_screen_size(c.d, &cw, &ch)
 	return int(cw), int(ch)

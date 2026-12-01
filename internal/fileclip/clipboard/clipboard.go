@@ -43,11 +43,14 @@ static void cs_clear_cb(GtkClipboard *cb, gpointer user) {
 	g_free(p);
 }
 
-// cs_read_target 读取剪贴板某个目标格式的原始字节（调用方负责 g_free）。
+// cs_read_target 读取剪贴板某个目标格式的原始字节（调用方负责 cs_free）。
 //
 // 不用 gotk3 的 SelectionData.GetData()：v0.6.3 里它的 native() 把
 // 「Go 包装结构体的地址」直接当成 GtkSelectionData*，拿到的长度/指针全是
 // 垃圾，调用即 SIGSEGV（实测在 slicebytetostring 里崩）。
+// 长度上限防御：某些应用会给出异常的 selection 长度，直接 g_malloc 会让
+// GLib 因分配失败而 abort（表现为进程凭空退出）。URI 列表远小于 1 MiB。
+#define CS_MAX_TARGET_BYTES (1024 * 1024)
 static guchar *cs_read_target(GtkClipboard *cb, const gchar *target, gint *out_len) {
 	*out_len = 0;
 	GtkSelectionData *sel = gtk_clipboard_wait_for_contents(cb, gdk_atom_intern(target, FALSE));
@@ -57,7 +60,7 @@ static guchar *cs_read_target(GtkClipboard *cb, const gchar *target, gint *out_l
 	gint len = gtk_selection_data_get_length(sel);
 	const guchar *data = gtk_selection_data_get_data(sel);
 	guchar *copy = NULL;
-	if (data != NULL && len > 0) {
+	if (data != NULL && len > 0 && len <= CS_MAX_TARGET_BYTES) {
 		copy = g_malloc((gsize)len);
 		memcpy(copy, data, (gsize)len);
 		*out_len = len;
@@ -65,6 +68,9 @@ static guchar *cs_read_target(GtkClipboard *cb, const gchar *target, gint *out_l
 	gtk_selection_data_free(sel);
 	return copy;
 }
+
+// cs_free 与 cs_read_target 的 g_malloc 配对，避免混用不同分配器。
+static void cs_free(void *p) { if (p) g_free(p); }
 
 // cs_set_files 把 names[i] 目标绑定到 datas[i]/lens[i] 的内容，并接管剪贴板。
 // 返回 0 表示 GTK 拒绝（例如已有另一个 set_with_data 未清理）。
@@ -203,6 +209,6 @@ func readTarget(cb *gtk.Clipboard, name string) []string {
 	if data == nil || n <= 0 {
 		return nil
 	}
-	defer C.free(unsafe.Pointer(data))
+	defer C.cs_free(unsafe.Pointer(data))
 	return fileclip.ParseList(C.GoStringN((*C.char)(unsafe.Pointer(data)), n))
 }

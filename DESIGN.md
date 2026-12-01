@@ -20,7 +20,7 @@
 | 纯 GTK3 | 不可行 | GTK3 没有进程外全局快捷键 API，也无法向其它程序注入按键 |
 | 桌面 DBus 接口 | 不可行 | 各桌面实现不一致，只能注册"唤起命令"，做不到"按下即弹、弹完粘贴"的闭环 |
 | X11（`XGrabKey` + `XTest`） | 采用 | 系统级抢键，任意焦点状态下有效；XTest 可注入 `Ctrl+V` |
-| Go + cgo（gotk3 v0.6.3） | 采用 | 单二进制、goroutine 处理 X11 事件循环、C 代码集中在一个包（约 150 行） |
+| Go + cgo（gotk3 v0.6.3） | 采用 | 单二进制、goroutine 处理 X11 事件循环、cgo 代码集中在 `x11` / `fileclip/clipboard` 两个包 |
 | Python / Electron | 放弃 | 常驻内存与启动开销显著高于等价的原生方案 |
 
 代价：必须依赖 cgo 与系统 GTK3 开发头文件构建；不能跑在纯 Wayland 会话（见 §6）。
@@ -44,7 +44,7 @@
 │  ┌─────────────────── X11 监听 goroutine ────────────────────┐    │
 │  │  独立 X Display 连接                                        │    │
 │  │   ├─ XGrabKey：系统级抢键，覆盖锁定键组合变体                │    │
-│  │   ├─ XNextEvent：阻塞等待（空闲 0 CPU，无轮询）              │    │
+│  │   ├─ XPending + poll(fd)：空闲 0 CPU，无轮询                 │    │
 │  │   └─ 命中 → IdleAdd → 主线程 Toggle 面板                    │    │
 │  │   按需：XTestFakeKeyEvent（Ctrl+V）、XQueryPointer（定位）    │    │
 │  └────────────────────────────────────────────────────────────┘    │
@@ -79,7 +79,8 @@ internal/
 ├── store/    历史唯一事实源：内存切片 + JSON/PNG 持久化 + 去重淘汰（互斥锁保护）
 ├── fileclip/ 文件引用：file: URI ↔ 本地路径、路径规范化/存在性过滤（纯逻辑，可单测）
 │   └── clipboard/  cgo：把 URI 列表写进 GTK 剪贴板、把剪贴板读成路径列表
-├── x11/      CGO 封装：XGrabKey / XNextEvent / XTestFakeKeyEvent / XQueryPointer / 快捷键解析
+├── x11/      CGO 封装：XGrabKey / XPending+poll / XTestFakeKeyEvent / XQueryPointer；
+│             所有 Xlib 调用由互斥锁串行化，另有链式 X 错误处理器
 ├── ui/       面板（panel.go）、设置窗口（settings.go）、托盘菜单（traymenu.go）、
 │             主题与字体 CSS（theme.go）、窗口图标（icon.go）
 └── app/      策略层：捕获时机、防回环、粘贴时序、防抖保存、单实例、信号处理
@@ -98,15 +99,20 @@ internal/
 
 ## 5. 关键设计决策
 
-1. **剪贴板监听用事件而非轮询**：`owner-change` 由 X 服务器推送，X11 goroutine 阻塞在
-   `XNextEvent`。两条链路上都没有定时器，这是「空闲零开销」的根基。
+1. **剪贴板监听用事件而非轮询**：`owner-change` 由 X 服务器推送；X11 goroutine 用
+   `XPending()` 检查队列，队列空时在「连接 fd + 唤醒管道」上 `poll(-1)`（不进 Xlib）。
+   两条链路都没有定时器，这既是「空闲零开销」的根基，也避免线程成为 `event_waiter`。
 2. **抢键要覆盖锁定键变体**：`XGrabKey` 只对完全匹配的修饰键状态生效，CapsLock/NumLock
    会改变状态位，每个组合都注册 `{0, Lock, Mod2, Lock+Mod2}` 等变体，否则
    「开了 NumLock 快捷键就失灵」。
 3. **面板内键盘导航靠 `XGrabKeyboard`**：窗口管理器把焦点判给谁并不可靠，弹出时直接抓键盘，
    托盘唤起（无窗口焦点）时也能 `↑/↓/Enter`。
-4. **`XInitThreads()` 必须早于第一次 Xlib 调用**：本进程有 GTK 与自有 X11 连接两条线程，
-   Xlib 的线程锁只能在还没打开任何 display 时装上，因此 `x11.InitThreads()` 排在 `gtk.Init` 之前。
+4. **Xlib 调用必须串行化，`XInitThreads()` 还要更早**：线程锁只能在还没打开任何 display
+   时装上，因此 `x11.InitThreads()` 排在 `gtk.Init` 之前。但光有锁不够：同一条连接上
+   「一个线程阻塞在 `XNextEvent`、另一个线程调 `XSync` 等回复」会触发 libX11 的
+   `xcb_io.c:257` 断言并 SIGABRT（0.0.2 的偶发崩溃）。`x11.Conn` 用一把互斥锁包住全部 Xlib
+   调用，事件循环改为 `XPending` + `poll(连接 fd)`，控制线程改完 X 状态后立刻写唤醒管道。
+   详见 `internal/x11/x11.go` 顶部注释。
 5. **持久化用 JSON + PNG，不引数据库**：原子写（临时文件 + rename）足够；图片以内容指纹命名，
    淘汰时同步删除，避免磁盘无限增长。
 6. **主题靠窗口级 CssProvider，不改全局主题**：样式都带 `#clipstack-panel` 前缀；同一窗口只保留
@@ -139,6 +145,13 @@ internal/
 - **`x-special/gnome-copied-files` 不能省**：只有标准 `text/uri-list` 时，Nautilus/Nemo/Caja
   不认为剪贴板里是「可复制的文件」。
 - **切片的「假清空」**：`s = s[:0]` 只是改长度，底层数组仍持有控件指针；销毁后必须逐个置 `nil`。
+- **libX11 1.8.x 的 `poll_for_event()` 硬断言**：一条 Display 上不能同时有线程阻塞等事件、
+  另一个线程等回复，否则直接 abort（见 §5 第 4 条）。唤醒管道**读写两端都要 `O_NONBLOCK`**：
+  只设写端时，排空管道的第二次 `read()` 会永久卡死事件循环。
+- **GDK 默认 X 错误处理器遇到 BadWindow 会 `exit(1)`**：遍历窗口树时窗口被销毁很常见，
+  必须装链式处理器，只吞掉 BadWindow / BadMatch / BadDrawable。
+- **读 selection 会跑嵌套 GTK 主循环**：`owner-change` 可能在读取期间再次触发捕获，需要
+  重入保护；`g_malloc` 的返回值要用 `g_free` 释放，不要混用 C `free`。
 
 ## 6. 数据结构
 

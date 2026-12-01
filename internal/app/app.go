@@ -58,6 +58,12 @@ type App struct {
 	// 防抖保存（主线程）
 	savePending bool
 
+	// 剪贴板捕获的重入保护（主线程）。WaitForText / wait_for_contents
+	// 会进入嵌套 GTK 主循环，期间 owner-change 定时器可能再次触发
+	// captureClipboard；嵌套读取 selection 是 GTK3 的经典崩溃来源。
+	capturing      bool
+	capturePending bool
+
 	// 托盘图标（可为 nil：托盘不可用时程序照常运行）
 	tray *tray.Tray
 
@@ -121,6 +127,10 @@ func Run(cfg config.Config) error {
 	// 就会随机以 xcb_io.c 的断言失败 abort（详见 x11.InitThreads 注释）。
 	x11.InitThreads()
 	gtk.Init(nil)
+	// X 错误处理器是进程全局的：GDK 的默认处理器遇到 BadWindow 会直接
+	// exit(1)。必须在 gtk.Init 之后装我们的链式处理器（保留 GDK 的处理器，
+	// 只吞掉「窗口刚好被销毁」这类良性异步错误）。
+	x11.InstallErrorHandler()
 	// 窗口图标：面板/设置窗口以及任务栏使用与桌面菜单一致的应用图标。
 	// 必须在创建任何窗口之前设置默认图标。
 	ui.InstallDefaultIcon()
@@ -702,6 +712,24 @@ func debugf(format string, args ...interface{}) {
 // text/uri-list，也有一份“路径文本”；先读文本就会把文件记成一条普通文本
 // 记录，粘贴时自然只能粘出路径（历史遗留的“粘出来是路径”就是这么来的）。
 func (a *App) captureClipboard() {
+	// 重入保护：读取 selection 会跑嵌套主循环，期间可能又触发
+	// owner-change 定时器；把重复请求合并成一次稍后的重读，绝不嵌套。
+	if a.capturing {
+		a.capturePending = true
+		return
+	}
+	a.capturing = true
+	defer func() {
+		a.capturing = false
+		if a.capturePending {
+			a.capturePending = false
+			glib.TimeoutAdd(captureDelayMs, func() bool {
+				a.captureClipboard()
+				return false
+			})
+		}
+	}()
+
 	// ---- 文件（只记引用路径，不碰磁盘上的文件）----
 	if paths := filecb.Read(a.clip); len(paths) > 0 {
 		debugf("捕获文件引用 %d 个: %v", len(paths), paths)

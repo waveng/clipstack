@@ -125,6 +125,77 @@ type menuItem struct {
 	enabled bool
 }
 
+// WatchWatcher 监视 org.kde.StatusNotifierWatcher 的上线事件，返回：
+//   - up：watcher 上线或掉线后重新上线时收到一次通知；
+//   - stop：程序退出时释放信号订阅与专用 D-Bus 连接。
+//
+// 为什么需要它：桌面自启的 clipstack 常常早于 Cinnamon 的 xapp-status
+// applet（实测 09:22:02.5 启动、applet 09:22:02.83 才加载），此时 watcher
+// 还没在会话总线上注册，RegisterStatusNotifierItem 会返回
+// "The name org.kde.StatusNotifierWatcher was not provided by any .service
+// files"。只尝试一次的话，整个登录会话都不会有托盘图标；watcher 崩溃重启
+// 后已注册的 SNI 项同样会丢失。这里用 DBus 的 NameOwnerChanged 信号驱动
+// 重注册，空闲不做任何轮询。
+func WatchWatcher() (<-chan struct{}, func(), error) {
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return nil, nil, fmt.Errorf("连接会话总线失败: %w", err)
+	}
+	rule := "type='signal',sender='org.freedesktop.DBus'," +
+		"interface='org.freedesktop.DBus',member='NameOwnerChanged'," +
+		"arg0='" + watcherName + "'"
+	if err := conn.BusObject().Call("org.freedesktop.DBus.AddMatch", 0, rule).Err; err != nil {
+		conn.Close()
+		return nil, nil, fmt.Errorf("订阅 watcher 信号失败: %w", err)
+	}
+	sigCh := make(chan *dbus.Signal, 16)
+	conn.Signal(sigCh)
+	up := make(chan struct{}, 1)
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	notify := func() {
+		select {
+		case up <- struct{}{}:
+		default:
+		}
+	}
+	go func() {
+		for {
+			select {
+			case sig := <-sigCh:
+				if sig == nil || sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) < 3 {
+					continue
+				}
+				name, _ := sig.Body[0].(string)
+				newOwner, _ := sig.Body[2].(string)
+				if name == watcherName && newOwner != "" {
+					notify()
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	stop := func() {
+		stopOnce.Do(func() {
+			close(done)
+			conn.RemoveSignal(sigCh)
+			_ = conn.BusObject().Call("org.freedesktop.DBus.RemoveMatch", 0, rule)
+			conn.Close()
+		})
+	}
+	return up, stop, nil
+}
+
+// Close 释放托盘占用的 D-Bus 连接，宿主会在连接断开时移除图标。
+// watcher 重新上线后由应用层调用 New 重建，避免留下失效的注册项。
+func (t *Tray) Close() {
+	if t != nil && t.conn != nil {
+		t.conn.Close()
+		t.conn = nil
+	}
+}
+
 // New 建立 D-Bus 会话连接，导出 SNI 对象与菜单，向 watcher 注册。
 // version 用于 Title/ToolTip。像素图在此从内嵌 PNG 解码一次。
 func New(version string) (*Tray, error) {

@@ -36,10 +36,10 @@ Go + GTK3 单文件实现，空闲 CPU 为 0，常态内存 15–20 MB。
 
 ```bash
 # deb（推荐，自动装桌面菜单与图标）
-sudo apt install ./clipstack_0.0.3_amd64.deb
+sudo apt install ./clipstack_0.0.4_amd64.deb
 
 # AppImage（免安装）
-chmod +x clipstack-0.0.3-x86_64.AppImage && ./clipstack-0.0.3-x86_64.AppImage
+chmod +x clipstack-0.0.4-x86_64.AppImage && ./clipstack-0.0.4-x86_64.AppImage
 ```
 
 各版本的发行说明、附件对比与 SHA-256 校验值见 [docs/releases/](docs/releases/)。

@@ -11,7 +11,7 @@ import (
 )
 
 // Version 程序版本号（--version 输出、托盘提示、打包文件名共用）。
-const Version = "0.0.3"
+const Version = "0.0.4"
 
 // Config 是程序全部可配置项。字段含义见 Default() 内注释与 README。
 type Config struct {

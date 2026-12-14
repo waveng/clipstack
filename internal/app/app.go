@@ -64,8 +64,9 @@ type App struct {
 	capturing      bool
 	capturePending bool
 
-	// 托盘图标（可为 nil：托盘不可用时程序照常运行）
-	tray *tray.Tray
+	// 托盘图标（可为 nil：watcher 未就绪时由重试逻辑补齐）
+	tray          *tray.Tray
+	trayWatchStop func() // 退出时释放 watcher 信号订阅
 
 	// 设置窗口（可为 nil：未打开过）
 	settings *ui.SettingsWindow
@@ -188,51 +189,70 @@ func Run(cfg config.Config) error {
 
 	// ---- 托盘图标（系统面板栏运行状态入口） ----
 	// 事件经 tray.Events 通道 + glib.IdleAdd 回主线程，与快捷键同一模式。
-	if tr, err := tray.New(config.Version); err != nil {
-		fmt.Fprintf(os.Stderr, "clipstack: 警告: 托盘不可用: %v\n", err)
-	} else {
-		app.tray = tr
-		app.updateTrayTip()
-		go func() {
-			for ev := range tray.Events {
-				switch ev {
-				case tray.EvToggle:
-					glib.IdleAdd(func() bool {
-						app.togglePanel(appPanel)
-						return false
-					})
-				case tray.EvClear:
-					glib.IdleAdd(func() bool {
-						if app.st.Clear() > 0 {
-							appPanel.Hide() // 面板正在显示时同步隐藏（下次 Show 会重建空列表）
-						}
-						app.updateTrayTip()
-						return false
-					})
-				case tray.EvSettings:
-					glib.IdleAdd(func() bool {
-						app.showSettings(appPanel)
-						return false
-					})
-				case tray.EvMenu:
-					glib.IdleAdd(func() bool {
-						app.showTrayMenu(appPanel)
-						return false
-					})
-				case tray.EvRestart:
-					glib.IdleAdd(func() bool {
-						app.restart()
-						return false
-					})
-				case tray.EvQuit:
-					glib.IdleAdd(func() bool {
-						app.quit()
-						return false
-					})
-				}
+	// 事件消费必须无条件启动：托盘可能是稍后才注册成功的。
+	safeGo("tray-events", func() {
+		for ev := range tray.Events {
+			switch ev {
+			case tray.EvToggle:
+				glib.IdleAdd(func() bool {
+					app.togglePanel(appPanel)
+					return false
+				})
+			case tray.EvClear:
+				glib.IdleAdd(func() bool {
+					if app.st.Clear() > 0 {
+						appPanel.Hide() // 面板正在显示时同步隐藏（下次 Show 会重建空列表）
+					}
+					app.updateTrayTip()
+					return false
+				})
+			case tray.EvSettings:
+				glib.IdleAdd(func() bool {
+					app.showSettings(appPanel)
+					return false
+				})
+			case tray.EvMenu:
+				glib.IdleAdd(func() bool {
+					app.showTrayMenu(appPanel)
+					return false
+				})
+			case tray.EvRestart:
+				glib.IdleAdd(func() bool {
+					app.restart()
+					return false
+				})
+			case tray.EvQuit:
+				glib.IdleAdd(func() bool {
+					app.quit()
+					return false
+				})
 			}
-		}()
+		}
+	})
+
+	// 自启往往早于桌面的 SNI watcher：首次注册失败不能就此放弃，否则整个
+	// 登录会话都没有图标。用 NameOwnerChanged 信号在 watcher 上线/重启时
+	// 重新注册（事件驱动，空闲不轮询），再加一个 30 秒低频兜底。
+	app.tryInitTray("启动", false)
+	if up, stop, err := tray.WatchWatcher(); err != nil {
+		fmt.Fprintf(os.Stderr, "clipstack: 警告: 无法监视托盘服务: %v\n", err)
+	} else {
+		app.trayWatchStop = stop
+		safeGo("tray-watcher", func() {
+			for range up {
+				glib.IdleAdd(func() bool {
+					app.tryInitTray("watcher 上线", true)
+					return false
+				})
+			}
+		})
 	}
+	glib.TimeoutAdd(30000, func() bool {
+		if app.tray == nil {
+			app.tryInitTray("定时兜底", false)
+		}
+		return true
+	})
 
 	// ---- 剪贴板监听 ----
 	// owner-change 是 GTK 事件驱动的信号：剪贴板所有权变化时才触发，
@@ -253,13 +273,13 @@ func Run(cfg config.Config) error {
 	// ---- 退出信号：保存并退出 ----
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
+	safeGo("signal", func() {
 		<-sigCh
 		glib.IdleAdd(func() bool {
 			app.quit()
 			return false
 		})
-	}()
+	})
 
 	fmt.Fprintf(os.Stderr, "clipstack 已启动：%d 条历史，快捷键 %s（Ctrl+C 退出）\n",
 		st.Len(), cfg.Hotkey)
@@ -274,6 +294,10 @@ func Run(cfg config.Config) error {
 // 拉起的子进程更快拿到锁。
 func (a *App) quit() {
 	_ = a.st.Save()
+	if a.trayWatchStop != nil {
+		a.trayWatchStop()
+		a.trayWatchStop = nil
+	}
 	if a.lockFile != nil {
 		_ = a.lockFile.Close()
 		a.lockFile = nil
@@ -313,6 +337,45 @@ func (a *App) restart() {
 }
 
 // updateTrayTip 更新托盘运行状态（标题与悬浮提示）。
+// tryInitTray 在主线程调用：首次注册，或在 watcher 换了实例后重建托盘图标。
+// rebuild=true 时先释放旧连接，否则宿主会残留一个已失效的注册项。
+func (a *App) tryInitTray(reason string, rebuild bool) {
+	if a.tray != nil {
+		if !rebuild {
+			return
+		}
+		a.tray.Close()
+		a.tray = nil
+	}
+	tr, err := tray.New(config.Version)
+	if err != nil {
+		if reason == "启动" {
+			fmt.Fprintf(os.Stderr, "clipstack: 警告: 托盘暂不可用（等待桌面托盘服务就绪）: %v\n", err)
+		} else {
+			debugf("app: 托盘注册失败（%s）: %v", reason, err)
+		}
+		return
+	}
+	a.tray = tr
+	a.updateTrayTip()
+	debugf("app: 托盘注册成功（%s）", reason)
+}
+
+// safeGo 启动长期 goroutine 并隔离 panic。
+// Go 中任意 goroutine 的 panic 都会终止整个进程；后台有 X11 事件循环、
+// 托盘事件分发等多个长期 goroutine，单个回调出错不该让剪贴板历史整个退出。
+func safeGo(name string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "clipstack: 后台任务 %s 异常（已隔离）: %v\n%s\n",
+					name, r, debug.Stack())
+			}
+		}()
+		fn()
+	}()
+}
+
 func (a *App) updateTrayTip() {
 	if a.tray == nil {
 		return
@@ -427,7 +490,7 @@ func (a *App) startOutsideWatch() {
 	a.outsideStop = stop
 	a.outMu.Unlock()
 
-	go func() {
+	safeGo("outside-click", func() {
 		t := time.NewTicker(40 * time.Millisecond)
 		defer t.Stop()
 		// 初始按键状态：面板可能是被鼠标点击唤起的，此时按键可能仍处于按下状态，
@@ -458,7 +521,7 @@ func (a *App) startOutsideWatch() {
 			}
 			down = pressed
 		}
-	}()
+	})
 }
 
 // stopOutsideWatch 停止外部点击监视（幂等）。
@@ -629,7 +692,7 @@ func (a *App) bindHotkey(toggle func()) error {
 	a.hotMu.Unlock()
 	debugf("app: 快捷键 %s 绑定成功（keycode=%d mods=0x%x）", spec, kc, mods)
 	{
-		go func() {
+		safeGo("x11-events", func() {
 			// 独立 goroutine：XNextEvent 阻塞等待按键事件（空闲零 CPU）。
 			// 两种模式：
 			//   1) 面板键盘抓取期间（panelGrabbed）：所有按键送达本连接，
@@ -693,7 +756,7 @@ func (a *App) bindHotkey(toggle func()) error {
 					return false
 				})
 			}
-		}()
+		})
 	}
 	return nil
 }
@@ -902,7 +965,7 @@ func (a *App) pasteEntry(index int) {
 	// 剪贴板所有权是异步的，但 GTK 在本进程主循环中应答 selection
 	// 请求——本进程常驻，目标应用粘贴时随时可取到内容。
 	target := a.pasteTarget
-	go func() {
+	safeGo("paste-delay", func() {
 		// 先让 GTK 完成 CLIPBOARD 所有权声明（主循环异步应答 selection），
 		// 否则目标应用按下 Ctrl+V 时读到的还是旧的剪贴板内容。
 		// 可通过配置 paste_delay_ms 调整（下限 120ms，网络应用恢复较慢时调大）。
@@ -925,7 +988,7 @@ func (a *App) pasteEntry(index int) {
 			}
 		}
 		a.x.FakeCtrlV()
-	}()
+	})
 }
 
 // scheduleSave 防抖保存：800ms 内的多次变更合并为一次写盘。

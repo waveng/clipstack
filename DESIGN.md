@@ -152,6 +152,13 @@ internal/
   必须装链式处理器，只吞掉 BadWindow / BadMatch / BadDrawable。
 - **读 selection 会跑嵌套 GTK 主循环**：`owner-change` 可能在读取期间再次触发捕获，需要
   重入保护；`g_malloc` 的返回值要用 `g_free` 释放，不要混用 C `free`。
+- **SNI watcher 上线晚于自启进程**：实测自启 09:22:02.5、Cinnamon 的 `xapp-status`
+  applet 09:22:02.83 才加载，此时 `RegisterStatusNotifierItem` 报
+  "name ... was not provided by any .service files"；只试一次会整场会话没有托盘图标。
+  必须订阅 DBus `NameOwnerChanged`，在 watcher 上线/崩溃重启时重新注册（事件驱动），
+  并留一个低频兜底；watcher 换实例后旧连接要先 `Close()` 再重建。
+- **任意 goroutine 的 panic 都会终止进程**：X11 事件循环、托盘事件分发等长期
+  goroutine 统一经 `safeGo` 启动并兜住 `recover()`，把单点异常降级为日志。
 
 ## 6. 数据结构
 

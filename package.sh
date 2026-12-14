@@ -20,12 +20,28 @@ if [ ! -x bin/clipstack ]; then
     echo "错误：bin/clipstack 不存在，请先运行 ./build.sh" >&2
     exit 1
 fi
-for f in /tmp/appimage-runtime "$APPIMAGE_RUNTIME"; do :; done
+RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 if [ ! -f "$APPIMAGE_RUNTIME" ]; then
     echo "提示：未找到 AppImage runtime（$APPIMAGE_RUNTIME），尝试下载…" >&2
-    curl -sL --max-time 60 -o "$APPIMAGE_RUNTIME" \
-        https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+    curl -sL --max-time 60 -o "$APPIMAGE_RUNTIME" "$RUNTIME_URL"
 fi
+# runtime 必须是完整的 ELF：section header 表（e_shoff + e_shnum*e_shentsize）
+# 落在文件末尾。官方 continuous runtime 会带一张表，AppImage 启动时要靠它
+# 定位 squashfs；若只保留了前 190KB（例如按第一个 hsqs 字面量截断），
+# 拼出来的 AppImage 会在启动时直接 SIGSEGV 且无任何输出。
+python3 - "$APPIMAGE_RUNTIME" <<'PY' || exit 1
+import struct, sys
+p = sys.argv[1]
+d = open(p, 'rb').read()
+if len(d) < 64 or d[:4] != b'\x7fELF':
+    sys.exit("错误：AppImage runtime 不是 ELF 文件：%s" % p)
+e_shoff, = struct.unpack_from('<Q', d, 0x28)
+e_shentsize, e_shnum = struct.unpack_from('<HH', d, 0x3a)
+end = e_shoff + e_shentsize * e_shnum
+if end > len(d):
+    sys.exit("错误：AppImage runtime 不完整（%d 字节，section header 需到 %d 字节）；\n"
+             "请重新下载完整 runtime 或从已发布的 AppImage 提取前 %d 字节" % end)
+PY
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
